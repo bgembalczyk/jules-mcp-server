@@ -200,3 +200,111 @@ describe('JulesClient Methods', () => {
   });
 });
 
+describe('JulesClient API key rotation', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('accepts multiple keys via JULES_API_KEYS (comma-separated)', () => {
+    vi.stubEnv('JULES_API_KEY', '');
+    vi.stubEnv('JULES_API_KEYS', 'key-one, key-two');
+    expect(() => new JulesClient()).not.toThrow();
+  });
+
+  it('rotates to the next key on 429 and retries without throwing', async () => {
+    vi.stubEnv('JULES_API_KEY', '');
+    vi.stubEnv('JULES_API_KEYS', 'key-one,key-two');
+    vi.stubEnv('JULES_API_TIMEOUT_MS', '500');
+    vi.stubEnv('JULES_API_MAX_RETRIES', '2');
+    const client = new JulesClient();
+    global.fetch = vi.fn();
+    const mockFetch = global.fetch as ReturnType<typeof vi.fn>;
+
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        statusText: 'Too Many Requests',
+        text: vi.fn().mockResolvedValue('Quota exceeded'),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: vi.fn().mockResolvedValue({ sources: [] }),
+      });
+
+    const response = await client.listSources();
+    expect(response).toEqual({ sources: [] });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    const firstCallHeaders = mockFetch.mock.calls[0][1].headers as Record<string, string>;
+    const secondCallHeaders = mockFetch.mock.calls[1][1].headers as Record<string, string>;
+    expect(firstCallHeaders['X-Goog-Api-Key']).toBe('key-one');
+    expect(secondCallHeaders['X-Goog-Api-Key']).toBe('key-two');
+  });
+
+  it('rotates on 401 as well as 429', async () => {
+    vi.stubEnv('JULES_API_KEY', '');
+    vi.stubEnv('JULES_API_KEYS', 'key-one,key-two');
+    const client = new JulesClient();
+    global.fetch = vi.fn();
+    const mockFetch = global.fetch as ReturnType<typeof vi.fn>;
+
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        statusText: 'Unauthorized',
+        text: vi.fn().mockResolvedValue('Invalid key'),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: vi.fn().mockResolvedValue({ sources: [] }),
+      });
+
+    await expect(client.listSources()).resolves.toEqual({ sources: [] });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('throws once all configured keys are exhausted', async () => {
+    vi.stubEnv('JULES_API_KEY', '');
+    vi.stubEnv('JULES_API_KEYS', 'key-one,key-two');
+    vi.stubEnv('JULES_API_MAX_RETRIES', '0');
+    const client = new JulesClient();
+    global.fetch = vi.fn();
+    const mockFetch = global.fetch as ReturnType<typeof vi.fn>;
+
+    mockFetch.mockResolvedValue({
+      ok: false,
+      status: 429,
+      statusText: 'Too Many Requests',
+      text: vi.fn().mockResolvedValue('Quota exceeded'),
+    });
+
+    await expect(client.listSources()).rejects.toThrow(JulesAPIError);
+    // One attempt per key: key-one, then key-two, then no more keys to rotate to.
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('a single configured key does not rotate and fails immediately on 429', async () => {
+    vi.stubEnv('JULES_API_KEY', 'only-key');
+    vi.stubEnv('JULES_API_KEYS', '');
+    vi.stubEnv('JULES_API_MAX_RETRIES', '0');
+    const client = new JulesClient();
+    global.fetch = vi.fn();
+    const mockFetch = global.fetch as ReturnType<typeof vi.fn>;
+
+    mockFetch.mockResolvedValue({
+      ok: false,
+      status: 429,
+      statusText: 'Too Many Requests',
+      text: vi.fn().mockResolvedValue('Quota exceeded'),
+    });
+
+    await expect(client.listSources()).rejects.toThrow(JulesAPIError);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+});
+
