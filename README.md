@@ -99,6 +99,11 @@ Create a `.env` file or set these in your shell:
 # Required - Your Jules API Key
 JULES_API_KEY=your_jules_api_key_here
 
+# Optional - Rotate between multiple Jules API keys (e.g. two Google AI Pro accounts).
+# Comma-separated; takes priority over JULES_API_KEY when set. On a 401/403/429
+# response the client automatically switches to the next key and keeps using it.
+# JULES_API_KEYS=key_from_account_1,key_from_account_2
+
 # Strongly Recommended - Encryption key for local schedules
 # Using JULES_API_KEY as fallback means rotating your API key will make all scheduled tasks unreadable.
 # Generate: node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"

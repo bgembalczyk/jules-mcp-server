@@ -38,25 +38,74 @@ export class JulesAPIError extends Error {
  */
 export class JulesClient {
   private readonly baseURL = 'https://jules.googleapis.com/v1alpha';
-  private readonly apiKey: string;
+  private readonly apiKeys: string[];
+  private currentKeyIndex = 0;
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
 
   /**
    * Creates an instance of JulesClient.
-   * @param apiKey - The API key for authentication. If not provided, it falls back to the JULES_API_KEY environment variable.
+   * @param apiKey - The API key for authentication. If not provided, it falls back to the
+   *   JULES_API_KEYS environment variable (comma-separated, for rotating between multiple
+   *   accounts) or JULES_API_KEY (single key).
    * @throws Error if no API key is provided or found in environment variables.
    */
   constructor(apiKey?: string) {
-    this.apiKey = apiKey || process.env.JULES_API_KEY || '';
-    if (!this.apiKey) {
+    if (apiKey) {
+      this.apiKeys = [apiKey];
+    } else {
+      const keysList = process.env.JULES_API_KEYS;
+      const singleKey = process.env.JULES_API_KEY;
+      this.apiKeys = keysList
+        ? keysList
+            .split(',')
+            .map((key) => key.trim())
+            .filter(Boolean)
+        : singleKey
+          ? [singleKey]
+          : [];
+    }
+
+    if (this.apiKeys.length === 0) {
       throw new Error(
-        'JULES_API_KEY environment variable is required. ' +
-          'Generate a key at https://jules.google/settings'
+        'JULES_API_KEY (or JULES_API_KEYS, comma-separated for multiple accounts) ' +
+          'environment variable is required. Generate a key at https://jules.google/settings'
       );
     }
     this.timeoutMs = Number(process.env.JULES_API_TIMEOUT_MS || 15000);
     this.maxRetries = Number(process.env.JULES_API_MAX_RETRIES || 2);
+  }
+
+  /**
+   * Whether an HTTP status indicates the currently active key can't be used
+   * (unauthorized, forbidden, or quota/rate limit exhausted).
+   */
+  private isKeyExhaustedStatus(status: number): boolean {
+    return status === 401 || status === 403 || status === 429;
+  }
+
+  /**
+   * Rotates to the next configured API key, e.g. after the active key runs out of quota.
+   * @returns True if there was another key to rotate to, false if the current key was the last one.
+   */
+  private rotateKey(): boolean {
+    if (this.currentKeyIndex >= this.apiKeys.length - 1) {
+      return false;
+    }
+    this.currentKeyIndex++;
+    return true;
+  }
+
+  /**
+   * Builds request headers using the currently active API key.
+   * @param extra - Additional headers to merge in.
+   */
+  private buildHeaders(extra?: RequestInit['headers']): Record<string, string> {
+    return {
+      'X-Goog-Api-Key': this.apiKeys[this.currentKeyIndex],
+      'Content-Type': 'application/json',
+      ...(extra as Record<string, string> | undefined),
+    };
   }
 
   /**
@@ -89,11 +138,6 @@ export class JulesClient {
     options: RequestInit = {}
   ): Promise<T> {
     const url = `${this.baseURL}${endpoint}`;
-    const headers = {
-      'X-Goog-Api-Key': this.apiKey,
-      'Content-Type': 'application/json',
-      ...options.headers,
-    };
 
     let attempt = 0;
     let lastError: unknown;
@@ -109,7 +153,7 @@ export class JulesClient {
       try {
         const response = await fetch(url, {
           ...options,
-          headers,
+          headers: this.buildHeaders(options.headers),
           signal: controller.signal,
         });
 
@@ -122,6 +166,17 @@ export class JulesClient {
             rawErrorBody.length > 500
               ? rawErrorBody.substring(0, 500) + '... [truncated]'
               : rawErrorBody;
+
+          // If the active key is unauthorized or out of quota, rotate to the next
+          // configured key (if any) and retry immediately — this doesn't consume a retry slot.
+          if (this.isKeyExhaustedStatus(response.status) && this.rotateKey()) {
+            lastError = new JulesAPIError(
+              `Jules API error: ${response.statusText}`,
+              response.status,
+              errorBody
+            );
+            continue;
+          }
 
           // Retry on transient 5xx
           if (response.status >= 500 && attempt < this.maxRetries) {
@@ -181,11 +236,6 @@ export class JulesClient {
     options: RequestInit = {}
   ): Promise<Record<string, unknown>> {
     const url = `${this.baseURL}${endpoint}`;
-    const headers = {
-      'X-Goog-Api-Key': this.apiKey,
-      'Content-Type': 'application/json',
-      ...options.headers,
-    };
 
     let attempt = 0;
     let lastError: unknown;
@@ -199,7 +249,11 @@ export class JulesClient {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), this.timeoutMs);
       try {
-        const response = await fetch(url, { ...options, headers, signal: controller.signal });
+        const response = await fetch(url, {
+          ...options,
+          headers: this.buildHeaders(options.headers),
+          signal: controller.signal,
+        });
         clearTimeout(timeoutId);
         if (!response.ok) {
           const rawErrorBody = await response.text();
@@ -208,6 +262,17 @@ export class JulesClient {
             rawErrorBody.length > 500
               ? rawErrorBody.substring(0, 500) + '... [truncated]'
               : rawErrorBody;
+
+          // If the active key is unauthorized or out of quota, rotate to the next
+          // configured key (if any) and retry immediately — this doesn't consume a retry slot.
+          if (this.isKeyExhaustedStatus(response.status) && this.rotateKey()) {
+            lastError = new JulesAPIError(
+              `Jules API error: ${response.statusText}`,
+              response.status,
+              errorBody
+            );
+            continue;
+          }
 
           // Retry on transient 5xx
           if (response.status >= 500 && attempt < this.maxRetries) {
